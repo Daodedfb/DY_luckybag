@@ -356,10 +356,7 @@ impl TaskPage {
     }
 
     async fn bring_to_front(&self) {
-        let _ = self
-            .driver
-            .call(&self.id, "bringToFront", json!({}), CLOSE_TIMEOUT)
-            .await;
+        // 本地补丁:不激活窗口,避免抢前台/跳桌面
     }
 
     pub(crate) async fn navigate(
@@ -598,16 +595,7 @@ impl Opened {
                 return result;
             }
         }
-        if self
-            .driver
-            .call(&page, "bringToFront", json!({}), CLOSE_TIMEOUT)
-            .await
-            .is_err()
-        {
-            return Reply::data(json!({
-                "success":true,"focused":false,"focusError":"浏览器页面已打开，但置前台失败"
-            }));
-        }
+        // 本地补丁:打开页面不置前台
         opened_successfully()
     }
 }
