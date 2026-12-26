@@ -469,10 +469,18 @@ pub(super) struct ScanHooks<S, C, T, P> {
     pub(super) on_scanned: P,
 }
 
+const MAX_WORKERS: usize = 5;
+
+enum WaitOutcome {
+    Elapsed,
+    ScaledDown,
+    Stopped,
+}
+
 pub(super) async fn scan_cookies<S, C, T, P>(
     workspace: &Workspace,
     generation: u64,
-    threads: usize,
+    threads: watch::Receiver<usize>,
     cookies: Vec<String>,
     hooks: ScanHooks<S, C, T, P>,
     queue: &UploadQueue,
@@ -496,14 +504,14 @@ where
     let home = Url::parse(workspace.tasks.home()).map_err(|_| "直播活动首页暂时不可用")?;
     let pool = Arc::new(CookiePool::new(cookies));
     let recent = Arc::new(RecentRooms::new(ROOM_COOLDOWN));
-    let worker_threads = threads.clamp(1, 5);
-    let active_workers = Arc::new(AtomicUsize::new(worker_threads));
+    let initial_threads = (*threads.borrow()).clamp(1, MAX_WORKERS);
+    let active_workers = Arc::new(AtomicUsize::new(initial_threads));
     let (worker_cancel, _) = watch::channel(false);
     let fatal_error: Mutex<Option<String>> = Mutex::new(None);
     on_cookie_count(pool.len());
-    on_active_threads(worker_threads);
+    on_active_threads(initial_threads);
     diag_record(format!(
-        "[collection] scan_start threads={worker_threads} cookies={} scope={}",
+        "[collection] scan_start threads={initial_threads} cookies={} scope={}",
         pool.len(),
         scope_label(scope_for_round())
     ));
@@ -516,22 +524,51 @@ where
     let home_ref = &home;
 
     // 1:1 with original 2.0.10 CollectManager.js + worker.jsc:
-    // spawn N independent worker loops (1..=5), each pulling /webcast/feed/, checking rooms,
-    // fetching room details with visit jitter, and pushing into the shared upload queue.
-    let workers = (0..worker_threads).map(|_| {
+    // spawn up to MAX_WORKERS (5) independent worker loops; excess slots park cleanly
+    // until thread count increases, so runtime thread changes apply safely without restart.
+    let workers = (0..MAX_WORKERS).map(|worker_id| {
         let pool = Arc::clone(&pool);
         let recent = Arc::clone(&recent);
         let active_workers = Arc::clone(&active_workers);
         let worker_cancel = worker_cancel.clone();
         let mut local_stop = worker_cancel.subscribe();
         let mut outer_stop = stop.clone();
+        let mut worker_threads = threads.clone();
         async move {
+            let mut active = worker_id < initial_threads;
             let outcome: Result<(), String> = loop {
                 if *outer_stop.borrow()
                     || *local_stop.borrow()
                     || workspace.session_generation().ok() != Some(generation)
                 {
                     break Ok(());
+                }
+                let desired = (*worker_threads.borrow()).clamp(1, MAX_WORKERS);
+                if worker_id >= desired {
+                    if active {
+                        active = false;
+                        let remaining = active_workers
+                            .fetch_sub(1, Ordering::AcqRel)
+                            .saturating_sub(1);
+                        active_threads_ref(remaining);
+                    }
+                    let wake = tokio::select! {
+                        biased;
+                        _ = outer_stop.wait_for(|v| *v) => false,
+                        _ = local_stop.wait_for(|v| *v) => false,
+                        res = worker_threads.wait_for(|&n| worker_id < n.clamp(1, MAX_WORKERS)) => {
+                            res.is_ok()
+                        }
+                    };
+                    if !wake {
+                        break Ok(());
+                    }
+                    continue;
+                }
+                if !active {
+                    active = true;
+                    let running = active_workers.fetch_add(1, Ordering::AcqRel) + 1;
+                    active_threads_ref(running);
                 }
                 let Some((ck, remaining)) = pool.next() else {
                     break Err(ERR_COOKIE_MISSING.into());
@@ -557,10 +594,18 @@ where
                     }
                     FeedOutcome::Retryable => {
                         let delay = Duration::from_secs(2) + jitter_ms(0, 3000);
-                        if !wait_either(&mut outer_stop, &mut local_stop, delay).await {
-                            break Ok(());
+                        match wait_worker(
+                            &mut outer_stop,
+                            &mut local_stop,
+                            &mut worker_threads,
+                            worker_id,
+                            delay,
+                        )
+                        .await
+                        {
+                            WaitOutcome::Stopped => break Ok(()),
+                            WaitOutcome::Elapsed | WaitOutcome::ScaledDown => continue,
                         }
-                        continue;
                     }
                 };
 
@@ -582,7 +627,10 @@ where
                         Ok(pending) => {
                             let items: Vec<RoomWork> = pending.into_work_items();
                             for item in items {
-                                if *outer_stop.borrow() || *local_stop.borrow() {
+                                if *outer_stop.borrow()
+                                    || *local_stop.borrow()
+                                    || worker_id >= (*worker_threads.borrow()).clamp(1, MAX_WORKERS)
+                                {
                                     break;
                                 }
                                 let Some(entry) = item.feed_entry.as_ref() else {
@@ -595,14 +643,17 @@ where
                                 let Some((detail_ck, _)) = pool.next() else {
                                     break;
                                 };
-                                if !wait_either(
+                                match wait_worker(
                                     &mut outer_stop,
                                     &mut local_stop,
+                                    &mut worker_threads,
+                                    worker_id,
                                     jitter_ms(VISIT_DELAY_MIN_MS, VISIT_DELAY_MAX_MS),
                                 )
                                 .await
                                 {
-                                    break;
+                                    WaitOutcome::Stopped | WaitOutcome::ScaledDown => break,
+                                    WaitOutcome::Elapsed => {}
                                 }
                                 let (activities, denial) = tokio::select! {
                                     biased;
@@ -656,8 +707,20 @@ where
                     }
                 }
 
-                if !wait_either(&mut outer_stop, &mut local_stop, delay).await {
-                    break Ok(());
+                if worker_id >= (*worker_threads.borrow()).clamp(1, MAX_WORKERS) {
+                    continue;
+                }
+                match wait_worker(
+                    &mut outer_stop,
+                    &mut local_stop,
+                    &mut worker_threads,
+                    worker_id,
+                    delay,
+                )
+                .await
+                {
+                    WaitOutcome::Stopped => break Ok(()),
+                    WaitOutcome::Elapsed | WaitOutcome::ScaledDown => {}
                 }
             };
 
@@ -668,10 +731,12 @@ where
                 }
                 let _ = worker_cancel.send_replace(true);
             }
-            let remaining = active_workers
-                .fetch_sub(1, Ordering::AcqRel)
-                .saturating_sub(1);
-            active_threads_ref(remaining);
+            if active {
+                let remaining = active_workers
+                    .fetch_sub(1, Ordering::AcqRel)
+                    .saturating_sub(1);
+                active_threads_ref(remaining);
+            }
         }
     });
 
@@ -689,16 +754,25 @@ where
     }
 }
 
-async fn wait_either(
+async fn wait_worker(
     outer: &mut watch::Receiver<bool>,
     inner: &mut watch::Receiver<bool>,
+    threads: &mut watch::Receiver<usize>,
+    worker_id: usize,
     delay: Duration,
-) -> bool {
+) -> WaitOutcome {
     tokio::select! {
         biased;
-        _ = outer.wait_for(|v| *v) => false,
-        _ = inner.wait_for(|v| *v) => false,
-        () = tokio::time::sleep(delay) => true,
+        _ = outer.wait_for(|v| *v) => WaitOutcome::Stopped,
+        _ = inner.wait_for(|v| *v) => WaitOutcome::Stopped,
+        res = threads.wait_for(|&n| worker_id >= n.clamp(1, MAX_WORKERS)) => {
+            if res.is_ok() {
+                WaitOutcome::ScaledDown
+            } else {
+                WaitOutcome::Stopped
+            }
+        }
+        () = tokio::time::sleep(delay) => WaitOutcome::Elapsed,
     }
 }
 

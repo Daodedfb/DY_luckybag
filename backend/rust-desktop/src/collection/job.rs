@@ -48,6 +48,7 @@ struct State {
     generation: u64,
     scope: Kinds,
     threads: f64,
+    manually_stopped: bool,
     job: Option<Arc<Job>>,
     restart_sources: Option<Sources>,
 }
@@ -84,7 +85,7 @@ struct Job {
     stop: watch::Sender<bool>,
     status: Mutex<Status>,
     initial_scope: Kinds,
-    threads: usize,
+    threads: watch::Sender<usize>,
     automatic: bool,
 }
 
@@ -145,6 +146,7 @@ impl Default for Collection {
                 generation: 0,
                 scope: Kinds::BOTH,
                 threads: THREADS,
+                manually_stopped: false,
                 job: None,
                 restart_sources: None,
             }),
@@ -219,6 +221,7 @@ impl State {
     }
 
     fn begin(&mut self, initial_scope: Kinds, automatic: bool) -> Arc<Job> {
+        let threads = self.threads.ceil().clamp(1.0, THREADS) as usize;
         let job = Arc::new(Job {
             stop: watch::channel(false).0,
             status: Mutex::new(Status {
@@ -226,7 +229,7 @@ impl State {
                 ..Status::new("running")
             }),
             initial_scope,
-            threads: self.threads.ceil() as usize,
+            threads: watch::channel(threads).0,
             automatic,
         });
         self.restart_sources = None;
@@ -239,7 +242,7 @@ impl State {
         targets: Vec<AccountTarget>,
         prepared_cookies: Vec<String>,
     ) -> Option<(Arc<Job>, Sources)> {
-        if targets.is_empty() && prepared_cookies.is_empty() {
+        if self.manually_stopped || (targets.is_empty() && prepared_cookies.is_empty()) {
             return None;
         }
         if let Some(job) = &self.job {
@@ -304,6 +307,10 @@ impl State {
         {
             return None;
         }
+        if self.manually_stopped {
+            self.restart_sources = None;
+            return None;
+        }
         let sources = self.restart_sources.take()?;
         let prepared_cookies = prepared_cookies?;
         match sources {
@@ -336,6 +343,7 @@ impl Collection {
             job.stop();
         }
         state.restart_sources = None;
+        state.manually_stopped = false;
         state.generation = generation;
         drop(state);
         *self.auto_imported.lock().unwrap() = (generation, Vec::new());
@@ -354,6 +362,13 @@ impl Collection {
             if !guard.1.iter().any(|existing| existing.ck == item.ck) {
                 guard.1.push(item.clone());
             }
+        }
+    }
+
+    pub(crate) fn clear_manual_stop(&self, generation: u64) {
+        let mut state = self.state.lock().unwrap();
+        if state.generation == generation {
+            state.manually_stopped = false;
         }
     }
 
@@ -381,6 +396,7 @@ impl Collection {
             return session_changed();
         }
         if stop {
+            state.manually_stopped = true;
             state.restart_sources = None;
             if let Some(job) = &state.job {
                 job.stop();
@@ -394,15 +410,26 @@ impl Collection {
             Ok(value) => value,
             Err(reply) => return reply,
         };
+        let needed = workspace.tasks.collection_kinds(generation);
         let mut state = self.state.lock().unwrap();
         if state.generation != generation {
             return session_changed();
         }
-        if state.busy() {
-            return Reply::error(409, "请在采集停止后修改线程数。");
+        let clamped = if threads.is_finite() {
+            threads.clamp(1.0, THREADS)
+        } else {
+            THREADS
+        };
+        state.threads = clamped;
+        let target = clamped.ceil().clamp(1.0, THREADS) as usize;
+        if let Some(job) = &state.job {
+            job.threads.send_replace(target);
+            let mut status = job.status.lock().unwrap();
+            if status.status == "running" {
+                status.active_thread_count = target;
+            }
         }
-        state.threads = threads.clamp(1.0, THREADS);
-        state.reply(Kinds::NONE)
+        state.reply(needed)
     }
 
     pub(crate) fn scope(&self, workspace: &Workspace, scope: &str) -> Reply {
@@ -473,6 +500,7 @@ pub(crate) fn start_manual(workspace: &Arc<Workspace>, headers: &[Value]) -> Rep
         if state.generation != generation {
             return session_changed();
         }
+        state.manually_stopped = false;
         if state.busy() {
             return state.reply(needed);
         }
@@ -484,7 +512,7 @@ pub(crate) fn start_manual(workspace: &Arc<Workspace>, headers: &[Value]) -> Rep
             status.available_ck = cookies.len();
             status.total_ck = cookies.len();
             status.source_count = Some(cookies.len());
-            status.active_thread_count = job.threads.clamp(1, 5);
+            status.active_thread_count = (*job.threads.borrow()).clamp(1, 5);
             status.account_session = Some("online");
         }
         (job, Sources::Cookies(cookies), state.reply(needed))
@@ -601,6 +629,7 @@ pub(crate) async fn start_with_group(
         if state.generation != generation {
             return session_changed();
         }
+        state.manually_stopped = false;
         if state.busy() {
             return Reply::error(409, "采集状态已变更，请重新启动任务。");
         }
@@ -701,7 +730,7 @@ async fn run(
                         status.available_ck = cookies.len();
                         status.total_ck = cookies.len();
                         status.source_count = Some(cookies.len());
-                        status.active_thread_count = job.threads.clamp(1, 5);
+                        status.active_thread_count = (*job.threads.borrow()).clamp(1, 5);
                         status.account_session = Some("online");
                     }
                 }
@@ -727,7 +756,7 @@ async fn run(
                         let scan = super::http_worker::scan_cookies(
                             &workspace,
                             generation,
-                            job.threads,
+                            job.threads.subscribe(),
                             cookies,
                             super::http_worker::ScanHooks {
                                 scope_for_round: || {

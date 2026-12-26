@@ -307,19 +307,22 @@ async fn dispatch(workspace: &Arc<Workspace>, generation: u64) {
             }
         }
         state.start_ready();
+        let started_workers = !workers.is_empty();
         for (work, account) in workers {
             tokio::spawn(runner::execute(Arc::clone(workspace), work, account));
         }
-        let prepared_cookies = state
-            .schedules
-            .as_ref()
-            .map(Dispatch::prepared_cookies)
-            .unwrap_or_default();
-        collection::start_scheduled(
-            workspace,
-            generation,
-            sources.into_targets(),
-            prepared_cookies,
-        );
+        if started_workers {
+            let prepared_cookies = state
+                .schedules
+                .as_ref()
+                .map(Dispatch::prepared_cookies)
+                .unwrap_or_default();
+            collection::start_scheduled(
+                workspace,
+                generation,
+                sources.into_targets(),
+                prepared_cookies,
+            );
+        }
     }
 }

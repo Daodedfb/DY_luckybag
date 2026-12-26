@@ -47,8 +47,8 @@ function toolbar({fallback=false}={}) {
 test('toolbar transitions preserve text, thread defaults, counters and disabled controls', async () => {
   const {get,window,requests,timers} = toolbar();
   for (const [status,toggle,threadsDisabled,toggleDisabled,delay] of [
-    ['running','停止采集',true,false,1500],
-    ['stopping','开始采集',true,true,1500],
+    ['running','停止采集',false,false,1500],
+    ['stopping','开始采集',false,true,1500],
     ['idle','开始采集',false,false,0],
   ]) {
     const refresh=window.enterCollectionView();
@@ -58,7 +58,10 @@ test('toolbar transitions preserve text, thread defaults, counters and disabled 
     assert.equal(get('lottery-collection-toggle').textContent,toggle);
     assert.equal(get('lottery-collection-toggle').disabled,toggleDisabled);
     assert.equal(get('lottery-collection-thread-count').disabled,threadsDisabled);
-    assert.equal(get('board-collect-state').textContent,status === 'running' ? '采集中 · 2 个线程' : '未启动');
+    assert.equal(
+      get('board-collect-state').textContent,
+      status === 'running' ? '采集中 · 2 个线程' : status === 'stopping' ? '停止中' : '未启动',
+    );
     assert.equal(get('board-collect-state').title,'fixture');
     assert.equal(get('board-collect-scanned').textContent,'007');
     assert.deepEqual(Array.from(timers.values(),timer=>timer.delay),delay ? [delay] : []);

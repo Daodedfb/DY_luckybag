@@ -96,7 +96,7 @@ const workbenchRules = (() => {
   let managerImport, managerImportFlow;
   let managerPage, managerGroupProjection, cookieStorage;
   const managerKeys = new Map();
-  let collectionReply, collectionPoll, collectionUsable, collectionConfirm;
+  let collectionReply, collectionPoll, collectionUsable, collectionConfirm, collectionCommandSeq = 0;
   const collectionMethods = [
     'Workspace.LotteryCollectionStatus',
     'Workspace.StartLotteryCollection',
@@ -233,7 +233,10 @@ const workbenchRules = (() => {
       board_page_redraw() { syncAccountWorkspaceView(); },
       collection_field(s,n,k,m,f,l,d,r) {
         const node = element(s,n);
-        if (node) node[text(k,m)] = String(collectionSnapshot?.[text(f,l)] ?? text(d,r));
+        if (!node) return;
+        const prop = text(k,m);
+        if (prop === 'value' && collectionSnapshot !== undefined && !collectionReply?.forceValue && document.activeElement === node) return;
+        node[prop] = String(collectionSnapshot?.[text(f,l)] ?? text(d,r));
       },
       collection_thread_label(p,n,s,m,f,k) {
         const node = get('board-collect-state');
@@ -4125,18 +4128,23 @@ const workbenchRules = (() => {
     return page;
   }
   async function refreshCollection(operation=0,...values) {
+    if (operation !== 0) collectionCommandSeq++;
     const request = exports.collection_begin_request(operation);
     try {
       const value = unwrap(await window.mygo.call(collectionMethods[operation],...values));
-      withCollectionReply({value},() => exports.collection_request_resolved(request,authenticated,operation));
+      withCollectionReply({value,forceValue:operation === 3},() =>
+        exports.collection_request_resolved(request,authenticated,operation));
     } catch (error) {
-      withCollectionReply({error},() => exports.collection_request_failed(request,authenticated));
+      withCollectionReply({error,forceValue:operation === 3},() =>
+        exports.collection_request_failed(request,authenticated));
     }
   }
   async function loadBoardCollectionSnapshot() {
+    const seq = collectionCommandSeq;
     try {
       const value = unwrap(await window.mygo.call(collectionMethods[0]));
-      withCollectionReply({value},() => exports.collection_apply_snapshot(authenticated));
+      if (seq !== collectionCommandSeq) return;
+      withCollectionReply({value,forceValue:false},() => exports.collection_apply_snapshot(authenticated));
     } catch { /* Keep the last confirmed toolbar state while the local service recovers. */ }
   }
   async function stopTasksAndCollectionAfterCancelledStart() {

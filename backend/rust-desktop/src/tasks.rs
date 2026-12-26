@@ -563,7 +563,11 @@ pub(crate) async fn start_bound(workspace: &Arc<Workspace>, input: &[Value]) -> 
         Ok(value) => value,
         Err(reply) => return reply,
     };
-    start(workspace, generation, input, StartKind::Bound).await
+    let reply = start(workspace, generation, input, StartKind::Bound).await;
+    if reply.code == 200 {
+        workspace.collection.clear_manual_stop(generation);
+    }
+    reply
 }
 
 pub(crate) async fn start(

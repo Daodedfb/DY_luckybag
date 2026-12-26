@@ -178,18 +178,19 @@ async fn cookie_collection_starts_http_worker_without_opening_browsers() {
     .unwrap();
 
     requests.usable.store(true, Ordering::Relaxed);
-    let targets = accounts(
-        &workspace,
-        workspace.session_generation().unwrap(),
-        &[SELECTED, EMPTY],
-    )
-    .await;
-    start_scheduled(
-        &workspace,
-        workspace.session_generation().unwrap(),
-        targets,
-        Vec::new(),
+    let generation = workspace.session_generation().unwrap();
+    let targets = accounts(&workspace, generation, &[SELECTED, EMPTY]).await;
+    start_scheduled(&workspace, generation, targets, Vec::new());
+    assert_eq!(
+        call(&workspace, "LotteryCollectionStatus", vec![])
+            .await
+            .data["status"],
+        "stopped"
     );
+
+    workspace.collection.clear_manual_stop(generation);
+    let targets = accounts(&workspace, generation, &[SELECTED, EMPTY]).await;
+    start_scheduled(&workspace, generation, targets, Vec::new());
     timeout(Duration::from_secs(3), async {
         loop {
             let status = call(&workspace, "LotteryCollectionStatus", vec![])

@@ -244,3 +244,48 @@ async fn stopping_tasks_and_resetting_the_session_discard_queued_collectors() {
     assert!(Arc::ptr_eq(state.job.as_ref().unwrap(), &next));
     assert_eq!(state.reply(Kinds::NONE).data["status"], "running");
 }
+
+#[tokio::test]
+async fn threads_can_update_while_running_and_manual_stop_blocks_scheduled_restarts() {
+    let (workspace, _server, generation) = fixture(None).await;
+    let targets = accounts(&workspace, generation, &[2]).await;
+    let job = workspace
+        .collection
+        .state
+        .lock()
+        .unwrap()
+        .begin(Kinds::LOTTERY, false);
+
+    let updated = workspace.collection.threads(&workspace, 2.0);
+    assert_eq!(updated.code, 200);
+    assert_eq!(updated.data["threadCount"], 2.0);
+    assert_eq!(updated.data["activeThreadCount"], 2);
+    assert_eq!(*job.threads.borrow(), 2);
+
+    let stopped = workspace.collection.status(&workspace, true);
+    assert_eq!(stopped.code, 200);
+    assert_eq!(stopped.data["status"], "stopping");
+    {
+        let mut state = workspace.collection.state.lock().unwrap();
+        assert!(state.manually_stopped);
+        assert!(
+            state
+                .finish(generation, &job, &Ok(()), Some(vec!["sessionid=ok".into()]))
+                .is_none()
+        );
+        assert!(
+            state
+                .schedule(targets, vec!["sessionid=ok".into()])
+                .is_none()
+        );
+    }
+
+    workspace.collection.clear_manual_stop(generation);
+    let mut state = workspace.collection.state.lock().unwrap();
+    assert!(!state.manually_stopped);
+    assert!(
+        state
+            .schedule(Vec::new(), vec!["sessionid=ok".into()])
+            .is_some()
+    );
+}

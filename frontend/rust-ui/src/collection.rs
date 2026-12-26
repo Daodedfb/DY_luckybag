@@ -53,7 +53,7 @@ fn field(target: &str, key: &str, source: &str, fallback: &str) {
 
 fn collection_render(running: bool, stopping: bool) {
     toolbar::remember_running(running);
-    boolean(THREADS, "disabled", running || stopping);
+    boolean(THREADS, "disabled", false);
     field(THREADS, "value", "threadCount", "5");
     boolean(TOGGLE, "disabled", stopping);
     property(
@@ -83,6 +83,8 @@ fn collection_render(running: bool, stopping: bool) {
                 fallback.len(),
             )
         };
+    } else if stopping {
+        property(STATUS, "textContent", "停止中");
     } else {
         property(STATUS, "textContent", "未启动");
     }

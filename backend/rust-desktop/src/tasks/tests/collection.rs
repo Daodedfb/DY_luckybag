@@ -288,16 +288,14 @@ async fn chromium_collects_the_confirmed_room_and_submits_only_uncollected_activ
     })
     .await
     .unwrap();
-    assert_eq!(
-        call(
-            &workspace,
-            "SetLotteryCollectionThreadCount",
-            vec![json!(2)]
-        )
-        .await
-        .code,
-        409
-    );
+    let updated = call(
+        &workspace,
+        "SetLotteryCollectionThreadCount",
+        vec![json!(2)],
+    )
+    .await;
+    assert_eq!(updated.code, 200);
+    assert_eq!(updated.data["threadCount"], 2.0);
     assert_eq!(
         call(&workspace, "StopAllLiveLotteryTasks", vec![])
             .await
