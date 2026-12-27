@@ -19,7 +19,13 @@ jobs:
           rustup default stable
           rustup target add wasm32-unknown-unknown
           cargo build --release --locked -p zhisuan-desktop --bin zhisuan-desktop
+      - name: Build API binary
+        run: cargo build --release --locked -p zhisuan-api --bin zhisuan-api
       - uses: actions/upload-artifact@v4
         with:
           name: zhisuan-desktop-macos-arm64
           path: target/release/zhisuan-desktop
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zhisuan-api-macos-arm64
+          path: target/release/zhisuan-api
