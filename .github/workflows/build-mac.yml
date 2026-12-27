@@ -5,7 +5,7 @@ on:
       runner:
         description: macOS runner label
         required: false
-        default: 'macos-26'
+        default: 'macos-15-intel'
         type: string
   push:
     branches: [no-front]
@@ -13,25 +13,33 @@ permissions:
   contents: read
 jobs:
   build:
-    runs-on: ${{ inputs.runner || 'macos-26' }}
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
       - name: Build desktop binary
+        env:
+          ZHISUAN_DRIVER_URL: https://github.com/ShuaiLeiLu/DY_luckybag/releases/download/v0.1.291-r2/driver-1024efecc4b6d861332f9c82bf12e3595ff11658d7dce4922302241cd1646577.tar.gz
+          ZHISUAN_DRIVER_SHA256: 1024efecc4b6d861332f9c82bf12e3595ff11658d7dce4922302241cd1646577
+          ZHISUAN_BROWSERS_URL: https://github.com/ShuaiLeiLu/DY_luckybag/releases/download/v0.1.291-r2/browsers-e944453e98d3ced8fb893a5b39ea85f46af62e10b2c6b4c0df42aeaf4631127c.tar.gz
+          ZHISUAN_BROWSERS_SHA256: e944453e98d3ced8fb893a5b39ea85f46af62e10b2c6b4c0df42aeaf4631127c
         run: |
           rustup update stable --no-self-update
           rustup default stable
-          rustup target add wasm32-unknown-unknown
-          cargo build --release --locked -p zhisuan-desktop --bin zhisuan-desktop
+          rustup target add wasm32-unknown-unknown aarch64-apple-darwin
+          cargo build --release --locked --target aarch64-apple-darwin -p zhisuan-desktop --bin zhisuan-desktop
+          lipo target/aarch64-apple-darwin/release/zhisuan-desktop -verify_arch arm64
       - name: Build API binary
-        run: cargo build --release --locked -p zhisuan-api --bin zhisuan-api
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin -p zhisuan-api --bin zhisuan-api
+          lipo target/aarch64-apple-darwin/release/zhisuan-api -verify_arch arm64
       - uses: actions/upload-artifact@v4
         with:
           name: zhisuan-desktop-macos-arm64
-          path: target/release/zhisuan-desktop
+          path: target/aarch64-apple-darwin/release/zhisuan-desktop
       - uses: actions/upload-artifact@v4
         with:
           name: zhisuan-api-macos-arm64
-          path: target/release/zhisuan-api
+          path: target/aarch64-apple-darwin/release/zhisuan-api
